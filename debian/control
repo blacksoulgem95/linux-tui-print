@@ -1,0 +1,19 @@
+Source: linux-tui-print
+Section: utils
+Priority: optional
+Maintainer: Sofia Vicedomini <sofia@vicedominisoftworks.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Homepage: https://github.com/blacksoulgem95/linux-tui-print
+Rules-Requires-Root: no
+
+Package: linux-tui-print
+Architecture: all
+Depends: ${misc:Depends}, python3 (>= 3.11), python3-textual, cups-client, poppler-utils
+Recommends: avahi-utils
+Description: Modern TUI for printing PDFs on CUPS printers
+ linux-tui-print is a terminal user interface for printing PDF files through
+ CUPS. It provides printer selection, PDF picking, configurable print options
+ (copies, page ranges, scaling, color, duplex, quality), dynamic driver
+ options from lpoptions, a live lp command preview, job monitoring, and
+ diagnostics.

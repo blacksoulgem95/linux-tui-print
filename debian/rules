@@ -1,0 +1,11 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	# nothing to build (single Python script)
+
+override_dh_auto_install:
+	install -D -m 0755 linux-tui-print $(DESTDIR)/usr/bin/linux-tui-print
+	install -D -m 0644 README.md $(DESTDIR)/usr/share/doc/linux-tui-print/README.md

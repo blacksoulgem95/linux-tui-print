@@ -1,0 +1,102 @@
+name: Build packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-arch:
+    name: Arch package
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install deps
+        run: pacman -Syu --noconfirm git python python-textual cups poppler namcap pacman-contrib
+
+      - name: Prepare builder
+        run: |
+          useradd -m builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Set version from tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          [ -n "$VERSION" ] && sed -i "s/^pkgver=.*/pkgver=${VERSION}/" PKGBUILD
+          sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+
+      - name: Build package
+        run: |
+          su builder -c "cd '$GITHUB_WORKSPACE' && updpkgsums && makepkg --printsrcinfo > .SRCINFO && makepkg -sf --noconfirm"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          cp -v ./*.pkg.tar.* dist/
+          cp -v .SRCINFO dist/SRCINFO
+          ls -la dist
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: dist/*
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-package
+          path: dist/*
+
+  build-deb:
+    name: Debian/Ubuntu package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential debhelper dpkg-dev fakeroot
+
+      - name: Set version from tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -n "$VERSION" ]; then
+            sed -i "1s/(.*)/( ${VERSION}-1 )/" debian/changelog || true
+            # ensure exact version line
+            printf "linux-tui-print (%s-1) unstable; urgency=medium\n\n  * Release %s.\n\n -- Sofia Vicedomini <sofia@vicedominisoftworks.com>  %s\n" \
+              "$VERSION" "$VERSION" "$(date -R)" > debian/changelog
+          fi
+          cat debian/changelog
+
+      - name: Build .deb
+        run: |
+          dpkg-buildpackage -us -uc -b
+          mkdir -p dist
+          mv ../*.deb dist/ || true
+          mv ../*.changes dist/ || true
+          mv ../*.buildinfo dist/ || true
+          ls -la dist
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: dist/*
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-package
+          path: dist/*
