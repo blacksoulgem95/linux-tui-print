@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Python syntax check
+        run: python -m py_compile linux-tui-print
+
+      - name: Basic smoke import (textual optional in CI)
+        run: |
+          python - <<'PY'
+          # only syntax/structure; textual may not be installed in this runner
+          import ast, pathlib
+          ast.parse(pathlib.Path('linux-tui-print').read_text())
+          print('ast ok')
+          PY
+
+  pkgbuild:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: pacman -Syu --noconfirm git python namcap
+
+      - name: Check PKGBUILD/.SRCINFO in sync
+        run: |
+          useradd -m builder
+          chown -R builder:builder .
+          su builder -c "makepkg --printsrcinfo" > .SRCINFO.gen
+          if [ -f .SRCINFO ]; then
+            diff -u .SRCINFO .SRCINFO.gen
+          else
+            echo "No .SRCINFO committed yet (ok before first release tag); generated one for check."
+            cat .SRCINFO.gen
+          fi
+
+      - name: Namcap PKGBUILD
+        run: namcap -i PKGBUILD || true

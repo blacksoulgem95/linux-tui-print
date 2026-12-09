@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+"""linux-tui-print - Modern TUI for printing PDFs on CUPS."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from textual import on, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.reactive import reactive
+from textual.screen import ModalScreen
+from textual.widgets import (
+    Button,
+    DataTable,
+    Footer,
+    Header,
+    Input,
+    Label,
+    OptionList,
+    RadioButton,
+    RadioSet,
+    Select,
+    Static,
+    Switch,
+    TabbedContent,
+    TabPane,
+)
+
+VERSION = "0.1.0"
+
+# ----------------------------- shell helpers -----------------------------
+
+def run(cmd: list[str], timeout: float = 6.0) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout if isinstance(e.stdout, str) else (e.stdout or b"").decode(errors="replace")
+        err = e.stderr if isinstance(e.stderr, str) else (e.stderr or b"").decode(errors="replace")
+        return subprocess.CompletedProcess(cmd, 124, out, err + f"\n[timeout {timeout}s]")
+    except Exception as e:
+        return subprocess.CompletedProcess(cmd, 1, "", str(e))
+
+
+def have(cmd: str) -> bool:
+    return shutil.which(cmd) is not None
+
+
+def short(s: str, n: int = 140) -> str:
+    s = re.sub(r"\s+", " ", s or "").strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# ----------------------------- CUPS model -----------------------------
+
+@dataclass
+class PrinterInfo:
+    name: str
+    state: str = "sconosciuto"
+    enabled: bool = True
+    accepting: bool = True
+    is_default: bool = False
+    device_uri: str = ""
+    reasons: str = ""
+    jobs: list[str] = field(default_factory=list)
+
+
+@dataclass
+class OptionGroup:
+    key: str          # lpoptions key, e.g. MediaType
+    label: str        # human label
+    choices: list[str]
+    default: str
+
+
+def list_printers() -> list[PrinterInfo]:
+    names: list[str] = []
+    p = run(["lpstat", "-e"], timeout=3)
+    if p.returncode == 0 and p.stdout.strip():
+        names = [l.strip() for l in p.stdout.splitlines() if l.strip()]
+    if not names:
+        p = run(["lpstat", "-p"], timeout=3)
+        names = re.findall(r"^printer\s+(\S+)", p.stdout, re.M)
+    default = ""
+    d = run(["lpstat", "-d"], timeout=3)
+    m = re.search(r":\s*(.+)$", d.stdout.strip(), re.M)
+    if m:
+        default = m.group(1).strip()
+    printers = [PrinterInfo(name=n, is_default=(n == default)) for n in names]
+    ps = run(["lpstat", "-p"], timeout=3)
+    pa_all = run(["lpstat", "-a"], timeout=3)
+    for pr in printers:
+        line = ""
+        for ln in ps.stdout.splitlines():
+            if pr.name in ln:
+                line = ln.strip()
+                break
+        if line:
+            pr.state = short(line, 140)
+            low = line.lower()
+            pr.enabled = "disabilitata" not in low and "disabled" not in low
+        for ln in pa_all.stdout.splitlines():
+            if ln.startswith(pr.name + " ") or ln.startswith(pr.name + "\t"):
+                al = ln.lower()
+                if "not accepting" in al or "non accetta" in al:
+                    pr.accepting = False
+                elif "accepting" in al or "accetta" in al:
+                    pr.accepting = True
+                break
+    return printers
+
+
+def enrich_printer(pr: PrinterInfo) -> None:
+    v = run(["lpstat", "-v", pr.name], timeout=2)
+    vm = re.search(r":\s*(.+)$", v.stdout.strip(), re.M)
+    if vm:
+        pr.device_uri = vm.group(1).strip()
+    jo = run(["lpstat", "-o", pr.name], timeout=2)
+    pr.jobs = [ln.strip() for ln in jo.stdout.splitlines() if ln.strip()]
+    # reasons: fast single call
+    l = run(["lpstat", "-p", pr.name], timeout=2)
+    pr.reasons = ""
+
+
+def parse_lpoptions(printer: str) -> list[OptionGroup]:
+    p = run(["lpoptions", "-p", printer, "-l"])
+    groups: list[OptionGroup] = []
+    for ln in p.stdout.splitlines():
+        if ":" not in ln or "/" not in ln:
+            # fallback parse "Key/Label: a *b c"
+            if ":" in ln:
+                left, right = ln.split(":", 1)
+                key = left.split("/")[0].strip()
+                label = left.split("/", 1)[1].strip() if "/" in left else key
+                choices = [c.strip().strip('"') for c in right.split() if c.strip()]
+                default = next((c.lstrip("*") for c in choices if c.startswith("*")), choices[0] if choices else "")
+                choices = [c.lstrip("*") for c in choices]
+                if key and choices:
+                    groups.append(OptionGroup(key, label, choices, default))
+            continue
+        left, right = ln.split(":", 1)
+        key = left.split("/")[0].strip()
+        label = left.split("/", 1)[1].strip() if "/" in left else key
+        raw = [c.strip() for c in right.strip().split() if c.strip()]
+        choices: list[str] = []
+        default = ""
+        for c in raw:
+            v = c.strip('"')
+            if v.startswith("*"):
+                v = v[1:]
+                default = v
+            choices.append(v)
+        if not default and choices:
+            default = choices[0]
+        if key and choices:
+            groups.append(OptionGroup(key, label, choices, default))
+    return groups
+
+
+def ipptool_attr(printer: str, attr: str) -> str:
+    if not have("ipptool"):
+        return ""
+    uri = f"ipp://localhost/printers/{printer.replace(' ', '%20')}"
+    p = run(["ipptool", "-T", "3", "-tv", uri, "get-printer-attributes.test"], timeout=5)
+    for ln in p.stdout.splitlines():
+        if attr in ln and "=" in ln:
+            return ln.split("=", 1)[1].strip()
+    return ""
+
+
+def pdf_info(path: Path) -> dict[str, str]:
+    p = run(["pdfinfo", str(path)])
+    info: dict[str, str] = {"_error": p.stderr.strip() or p.stdout.strip() if p.returncode else ""}
+    for ln in p.stdout.splitlines():
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            info[k.strip()] = v.strip()
+    return info
+
+
+def collect_diagnostics(printer: str, job: str = "") -> str:
+    parts = []
+    pstate = run(["lpstat", "-p", printer])
+    parts.append(f"Stampante: {printer}")
+    parts.append(f"Stato: {short(pstate.stdout.strip() or pstate.stderr.strip(), 200)}")
+    v = run(["lpstat", "-v", printer])
+    parts.append(f"URI: {short(v.stdout.strip() or v.stderr.strip(), 200)}")
+    l = run(["lpstat", "-l", "-p", printer])
+    reasons = [ln.strip() for ln in l.stdout.splitlines() if any(x in ln.lower() for x in ["reason", "avvisi", "alerts", "connession", "connection"])]
+    if reasons:
+        parts.append("Dettagli:\n  " + "\n  ".join(short(r, 180) for r in reasons[:6]))
+    q = run(["lpstat", "-o", printer])
+    qlines = [ln.strip() for ln in q.stdout.splitlines() if ln.strip()]
+    parts.append("Coda:\n  " + ("\n  ".join(short(x, 180) for x in qlines[:8]) if qlines else "(vuota)"))
+    if job:
+        jn = run(["lpstat", "-W", "not-completed", "-o", printer])
+        jc = run(["lpstat", "-W", "completed", "-o", printer])
+        inq = any(job in ln for ln in jn.stdout.splitlines())
+        done = any(job in ln for ln in jc.stdout.splitlines())
+        st = "IN CODA" if inq else ("COMPLETATO" if done else "NON TROVATO / TERMINATO")
+        parts.append(f"Job {job}: {st}")
+        jl = run(["lpstat", "-l", "-o", job])
+        if jl.stdout.strip():
+            parts.append("Job detail:\n  " + "\n  ".join(short(x, 180) for x in jl.stdout.splitlines()[:8]))
+    log = Path("/var/log/cups/error_log")
+    if log.exists() and os.access(log, os.R_OK):
+        tail = run(["tail", "-n", "8", str(log)])
+        if tail.stdout.strip():
+            parts.append("CUPS error_log (tail):\n  " + "\n  ".join(short(x, 180) for x in tail.stdout.splitlines()[-8:]))
+    else:
+        parts.append("CUPS error_log: non leggibile (serve permesso/sudo)")
+    return "\n".join(parts)
+
+# ----------------------------- job/watch model -----------------------------
+
+@dataclass
+class JobState:
+    job_id: str
+    printer: str
+    file: str
+    command: list[str]
+    submitted_at: float = field(default_factory=time.time)
+    status: str = "inviato"
+    diagnostics: str = ""
+    done: bool = False
+
+
+def job_in_queue(printer: str, job_id: str) -> bool:
+    p = run(["lpstat", "-W", "not-completed", "-o", printer])
+    return any(job_id in ln for ln in p.stdout.splitlines())
+
+
+def job_completed(printer: str, job_id: str) -> bool:
+    p = run(["lpstat", "-W", "completed", "-o", printer])
+    return any(job_id in ln for ln in p.stdout.splitlines())
+
+
+# ----------------------------- UI widgets -----------------------------
+
+class ConfirmScreen(ModalScreen[bool]):
+    def __init__(self, msg: str, title: str = "Conferma"):
+        super().__init__()
+        self.msg = msg
+        self.title_txt = title
+
+    def compose(self) -> ComposeResult:
+        with Container(id="confirm-box"):
+            yield Label(self.title_txt, id="confirm-title")
+            yield Static(self.msg, id="confirm-msg")
+            with Horizontal(id="confirm-actions"):
+                yield Button("Sì", id="yes", variant="primary")
+                yield Button("No", id="no")
+
+    @on(Button.Pressed, "#yes")
+    def _yes(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#no")
+    def _no(self) -> None:
+        self.dismiss(False)
+
+
+class PrintApp(App[None]):
+    CSS = """
+    Screen { background: $surface; }
+    #body { height: 1fr; }
+    #left { width: 42%; min-width: 40; border-right: solid $primary 20%; padding: 0 1; }
+    #right { width: 1fr; padding: 0 1; }
+    .pane-title { text-style: bold; color: $accent; margin: 1 0; }
+    #pdf_table { height: 1fr; min-height: 10; }
+    #printer_table { height: 8; }
+    #status_log { height: 1fr; min-height: 8; border: solid $panel; padding: 0 1; overflow-y: auto; }
+    #diag { height: 1fr; border: solid $panel; padding: 0 1; overflow-y: auto; }
+    #cmd_preview { height: 5; border: solid $panel; padding: 0 1; overflow-x: auto; }
+    .row { height: auto; margin: 0 0 1 0; }
+    .row Label { width: 22; padding-top: 1; }
+    .row Input, .row Select { width: 1fr; }
+    #actions { height: auto; margin-top: 1; }
+    #actions Button { margin-right: 1; }
+    #confirm-box { width: 80; max-width: 95%; border: thick $accent; background: $panel; padding: 1 2; margin: 4 8; }
+    #confirm-title { text-style: bold; margin-bottom: 1; }
+    #confirm-actions { margin-top: 1; }
+    #confirm-actions Button { margin-right: 1; }
+    .small { color: $text-muted; }
+    """
+
+    BINDINGS = [
+        Binding("q", "quit", "Esci"),
+        Binding("r", "refresh", "Refresh"),
+        Binding("p", "print_now", "Stampa"),
+        Binding("f5", "refresh", "Refresh", show=False),
+    ]
+
+    auto_refresh = reactive(True)
+    selected_pdf: reactive[Path | None] = reactive(None)
+
+    def __init__(self, initial_pdf: str | None = None):
+        super().__init__()
+        self.initial_pdf = Path(initial_pdf).expanduser().resolve() if initial_pdf else None
+        self.printers: list[PrinterInfo] = []
+        self.printer_name: str = ""
+        self.option_groups: list[OptionGroup] = []
+        self.opt_widgets: dict[str, Select] = {}
+        self.jobs: dict[str, JobState] = {}
+        self._log_lines: list[str] = []
+        self._scan_dir = Path.cwd()
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        with Horizontal(id="body"):
+            with Vertical(id="left"):
+                yield Label("PDF (cwd, ~/Scaricati, ~/Documenti)", classes="pane-title")
+                with Horizontal(classes="row"):
+                    yield Input(placeholder="Filtro nome PDF…", id="pdf_filter")
+                with Horizontal(classes="row"):
+                    yield Input(value=str(Path.cwd()), placeholder="Cartella scansione", id="scan_dir")
+                    yield Button("Scan", id="scan_btn")
+                yield DataTable(id="pdf_table")
+                yield Label("File selezionato: (nessuno)", id="pdf_selected", classes="small")
+                yield Label("Stampanti", classes="pane-title")
+                yield DataTable(id="printer_table")
+                yield Label("", id="printer_meta", classes="small")
+
+            with Vertical(id="right"):
+                with TabbedContent(id="tabs"):
+                    with TabPane("Stampa", id="tab_print"):
+                        with VerticalScroll():
+                            yield Label("Impostazioni di stampa", classes="pane-title")
+                            with Horizontal(classes="row"):
+                                yield Label("Copie")
+                                yield Input(value="1", id="copies")
+                            with Horizontal(classes="row"):
+                                yield Label("Pagine (vuoto=tutte)")
+                                yield Input(value="", placeholder="es. 1-3,5", id="pages")
+                            with Horizontal(classes="row"):
+                                yield Label("Scala")
+                                yield Select([("1:1 (none)", "none"), ("Adatta (fit)", "fit"), ("Riempi (fill)", "fill"), ("Auto", "auto")], value="none", id="scale")
+                            with Horizontal(classes="row"):
+                                yield Label("Colore")
+                                yield Select([("Colore", "color"), ("Monocromatico", "monochrome"), ("Auto", "auto")], value="color", id="color_mode")
+                            with Horizontal(classes="row"):
+                                yield Label("Fronte/retro")
+                                yield Select([("Solo fronte", "one-sided"), ("Lato lungo", "two-sided-long-edge"), ("Lato corto", "two-sided-short-edge")], value="one-sided", id="sides")
+                            with Horizontal(classes="row"):
+                                yield Label("Qualità CUPS")
+                                yield Select([("High (4)", "4"), ("Normal (3)", "3"), ("Draft (2)", "2"), ("Default driver", "default")], value="3", id="quality")
+                            yield Label("Opzioni stampante (da lpoptions)", classes="pane-title")
+                            yield Container(id="dynamic_opts")
+                            yield Label("Comando lp", classes="pane-title")
+                            yield Static("", id="cmd_preview")
+                            with Horizontal(id="actions"):
+                                yield Button("Stampa", id="print_btn", variant="primary")
+                                yield Button("Aggiorna", id="refresh_btn")
+                                yield Button("Annulla job attivo", id="cancel_job_btn", variant="warning")
+                    with TabPane("Diagnostica", id="tab_diag"):
+                        yield Static("Nessuna diagnostica.", id="diag")
+                    with TabPane("Log", id="tab_log"):
+                        yield Static("", id="status_log")
+        yield Footer()
+
+    async def on_mount(self) -> None:
+        self.query_one("#pdf_table", DataTable).add_columns("File", "Modificato", "Cartella")
+        self.query_one("#pdf_table", DataTable).cursor_type = "row"
+        self.query_one("#printer_table", DataTable).add_columns("Stampante", "Stato", "Coda")
+        self.query_one("#printer_table", DataTable).cursor_type = "row"
+        self.app_log(f"linux-tui-print v{VERSION} avviato")
+        # carica subito (veloce) per non mostrare schermo vuoto
+        try:
+            self._refresh_printers_sync()
+            self._refresh_pdf_sync()
+            self.update_tables()
+            self.update_cmd_preview()
+            self.app_log(f"Trovate {len(self.printers)} stampanti, {len(getattr(self,'_pdf_files',[]))} PDF")
+        except Exception as e:
+            self.app_log(f"Init: {e}")
+        self.set_interval(8.0, self.auto_tick)
+        # opzioni/diagnostica in background (lpoptions può essere lento)
+        self.run_worker(self._load_options_and_diag(), exclusive=True, group="refresh")
+
+    def app_log(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        self._log_lines.append(f"[{ts}] {msg}")
+        self._log_lines = self._log_lines[-300:]
+        try:
+            self.query_one("#status_log", Static).update("\n".join(self._log_lines))
+        except Exception:
+            pass
+
+    async def action_refresh(self) -> None:
+        await self.refresh_all()
+
+    async def action_print_now(self) -> None:
+        self.run_worker(self.do_print(), exclusive=True, group="print")
+
+    async def _load_options_and_diag(self) -> None:
+        try:
+            self.refresh_dynamic_opts()
+            self.update_tables()
+            self.update_cmd_preview()
+        except Exception as e:
+            self.app_log(f"Opzioni: {e}")
+        if self.printer_name:
+            try:
+                diag = await asyncio.to_thread(collect_diagnostics, self.printer_name, self.current_job_id() or "")
+                self.query_one("#diag", Static).update(diag)
+            except Exception as e:
+                self.app_log(f"Diagnostica: {e}")
+
+    async def refresh_all(self, initial: bool = False) -> None:
+        await asyncio.to_thread(self._refresh_printers_sync)
+        await asyncio.to_thread(self._refresh_pdf_sync)
+        await self._load_options_and_diag()
+
+    def _refresh_printers_sync(self) -> None:
+        self.printers = list_printers()
+        if not self.printers:
+            self.printer_name = ""
+            return
+        names = [p.name for p in self.printers]
+        if self.printer_name not in names:
+            d = next((p.name for p in self.printers if p.is_default), names[0])
+            self.printer_name = d
+        # enrich selected printer only (fast)
+        cur = next((p for p in self.printers if p.name == self.printer_name), None)
+        if cur:
+            enrich_printer(cur)
+
+    def _refresh_pdf_sync(self) -> None:
+        filt = ""
+        try:
+            filt = self.query_one("#pdf_filter", Input).value.strip().lower()
+        except Exception:
+            pass
+        scan = self._scan_dir
+        try:
+            scan = Path(self.query_one("#scan_dir", Input).value).expanduser()
+        except Exception:
+            pass
+        roots: list[Path] = []
+        def add_root(p: Path, depth: int):
+            if p.exists() and p.is_dir():
+                roots.append((p, depth))
+        # scan selected dir shallowly by default; avoid recursive home scans
+        home = Path.home()
+        scan_depth = 1
+        if scan == home or str(scan) == str(home):
+            scan_depth = 0
+        add_root(scan, scan_depth)
+        for extra in [Path.home() / "Scaricati", Path.home() / "Downloads", Path.home() / "Documenti", Path.cwd()]:
+            add_root(extra, 1)
+        seen: set[str] = set()
+        files: list[Path] = []
+        def walk(root: Path, depth: int):
+            if len(files) >= 200:
+                return
+            try:
+                with os.scandir(root) as it:
+                    entries = list(it)
+            except Exception:
+                return
+            for e in entries:
+                if len(files) >= 200:
+                    return
+                name = e.name
+                if name.startswith('.'):
+                    continue
+                try:
+                    if e.is_file(follow_symlinks=False) and name.lower().endswith('.pdf'):
+                        rp = os.path.realpath(e.path)
+                        if rp in seen:
+                            continue
+                        seen.add(rp)
+                        if filt and filt not in name.lower():
+                            continue
+                        files.append(Path(e.path))
+                    elif depth > 0 and e.is_dir(follow_symlinks=False):
+                        walk(Path(e.path), depth - 1)
+                except Exception:
+                    continue
+        for r, depth in roots:
+            # dedupe roots
+            pass
+        seen_roots: set[str] = set()
+        for r, depth in roots:
+            rp = str(r.resolve())
+            if rp in seen_roots:
+                continue
+            seen_roots.add(rp)
+            walk(r, depth)
+            if len(files) >= 200:
+                break
+        files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+        self._pdf_files = files[:200]
+
+    def refresh_dynamic_opts(self) -> None:
+        if not self.printer_name:
+            return
+        try:
+            groups = parse_lpoptions(self.printer_name)
+        except Exception as e:
+            self.app_log(f"Errore lettura opzioni: {e}")
+            return
+        priority = ["PageSize", "MediaType", "InputSlot", "Duplex", "ColorModel", "cupsPrintQuality", "OutputBin", "Resolution", "print-scaling"]
+        groups.sort(key=lambda g: (priority.index(g.key) if g.key in priority else 999, g.label.lower()))
+        self.option_groups = groups
+        try:
+            cont = self.query_one("#dynamic_opts", Container)
+        except Exception:
+            return
+        cont.remove_children()
+        self.opt_widgets = {}
+        for g in groups:
+            opts = [(c, c) for c in g.choices]
+            if not opts:
+                continue
+            val = g.default if g.default in g.choices else g.choices[0]
+            try:
+                sel = Select(opts, value=val, id=f"opt_{re.sub(r'[^a-zA-Z0-9_]', '_', g.key)}", allow_blank=False)
+            except Exception:
+                sel = Select(opts, value=opts[0][1], allow_blank=False)
+            row = Horizontal(Label(g.label[:28]), sel, classes="row")
+            cont.mount(row)
+            self.opt_widgets[g.key] = sel
+
+    def update_tables(self) -> None:
+        try:
+            pt = self.query_one("#printer_table", DataTable)
+            pt.clear(columns=False)
+            for p in self.printers:
+                mark = "*" if p.name == self.printer_name else " "
+                state = short(p.state, 42)
+                jobs = str(len(p.jobs))
+                pt.add_row(f"{mark} {p.name}", state, jobs, key=p.name)
+        except Exception as e:
+            self.app_log(f"Tabella stampanti: {e}")
+
+        try:
+            meta = ""
+            cur = next((p for p in self.printers if p.name == self.printer_name), None)
+            if cur:
+                meta = f"URI: {short(cur.device_uri, 90)}"
+            self.query_one("#printer_meta", Label).update(meta)
+        except Exception:
+            pass
+
+        try:
+            dt = self.query_one("#pdf_table", DataTable)
+            dt.clear(columns=False)
+            for p in getattr(self, "_pdf_files", [])[:200]:
+                try:
+                    mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(p.stat().st_mtime))
+                except Exception:
+                    mtime = "?"
+                dt.add_row(p.name, mtime, short(str(p.parent), 40), key=str(p))
+        except Exception as e:
+            self.app_log(f"Tabella PDF: {e}")
+
+        if self.initial_pdf and self.initial_pdf.exists() and self.selected_pdf is None:
+            self.select_pdf(self.initial_pdf)
+
+    def select_pdf(self, path: Path) -> None:
+        self.selected_pdf = path
+        info = pdf_info(path)
+        err = info.get("_error")
+        summ = f"File selezionato: {path.name}"
+        if info.get("Pages"):
+            summ += f" | {info['Pages']} pag | {short(info.get('Page size','?'), 34)}"
+        if err and "Error" in err:
+            summ += f" | ERRORE: {short(err, 60)}"
+        self.query_one("#pdf_selected", Label).update(summ)
+
+    @on(DataTable.RowSelected, "#pdf_table")
+    def on_pdf_selected(self, ev: DataTable.RowSelected) -> None:
+        key = ev.row_key.value
+        if key:
+            self.select_pdf(Path(str(key)))
+
+    @on(DataTable.RowSelected, "#printer_table")
+    def on_printer_selected(self, ev: DataTable.RowSelected) -> None:
+        key = ev.row_key.value
+        if key and str(key) != self.printer_name:
+            self.printer_name = str(key)
+            self.app_log(f"Stampante selezionata: {self.printer_name}")
+            self.refresh_dynamic_opts()
+            self.update_cmd_preview()
+            self.update_tables()
+
+    @on(Button.Pressed, "#scan_btn")
+    def on_scan(self) -> None:
+        v = self.query_one("#scan_dir", Input).value.strip()
+        self._scan_dir = Path(v).expanduser() if v else Path.cwd()
+        self._refresh_pdf_sync()
+        self.update_tables()
+        self.app_log(f"Scan PDF: {self._scan_dir}")
+
+    @on(Button.Pressed, "#refresh_btn")
+    async def on_refresh(self) -> None:
+        await self.refresh_all()
+        self.update_tables()
+        self.app_log("Refresh completato")
+
+    @on(Input.Changed, "#pdf_filter")
+    def on_filter(self) -> None:
+        self._refresh_pdf_sync()
+        self.update_tables()
+
+    @on(Button.Pressed, "#cancel_job_btn")
+    def on_cancel_job(self) -> None:
+        self.run_worker(self._cancel_job_flow(), exclusive=True, group="print")
+
+    async def _cancel_job_flow(self) -> None:
+        jid = self.current_job_id()
+        if not jid:
+            self.app_log("Nessun job attivo da annullare")
+            return
+        ok = await self.push_screen_wait(ConfirmScreen(f"Annullare il job {jid}?", "Annulla job"))
+        if ok:
+            r = await asyncio.to_thread(run, ["cancel", "-u", os.environ.get("USER", ""), jid], 5)
+            if r.returncode != 0:
+                r = await asyncio.to_thread(run, ["cancel", jid], 5)
+            self.app_log(f"Cancel {jid}: rc={r.returncode} {short(r.stderr or r.stdout, 120)}")
+            await self.refresh_all()
+            self.update_tables()
+
+    def current_job_id(self) -> str:
+        for j in reversed(list(self.jobs.values())):
+            if not j.done:
+                return j.job_id
+        return ""
+
+    def build_command(self) -> tuple[list[str], str]:
+        if not self.selected_pdf:
+            return [], "Seleziona un PDF"
+        pdf = self.selected_pdf
+        if not pdf.exists():
+            return [], f"File non trovato: {pdf}"
+        copies = self.query_one("#copies", Input).value.strip() or "1"
+        if not re.fullmatch(r"[1-9][0-9]*", copies):
+            return [], "Copie non valide"
+        pages = self.query_one("#pages", Input).value.strip()
+        if pages and not re.fullmatch(r"[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*", pages):
+            return [], "Formato pagine non valido (es. 1-3,5)"
+        scale = self.query_one("#scale", Select).value
+        color = self.query_one("#color_mode", Select).value
+        sides = self.query_one("#sides", Select).value
+        quality = self.query_one("#quality", Select).value
+
+        cmd = ["lp", "-d", self.printer_name, "-n", copies, "-t", f"Print {pdf.name}"]
+        if pages:
+            cmd += ["-P", pages]
+        cmd += ["-o", "media=A4", "-o", "job-sheets=none,none", "-o", f"print-scaling={scale}"]
+        if quality != "default":
+            cmd += ["-o", f"print-quality={quality}"]
+            qname = {'4': 'High', '3': 'Normal', '2': 'Draft'}.get(str(quality))
+            if qname:
+                cmd += ["-o", f"cupsPrintQuality={qname}"]
+        if color in ("color", "monochrome", "auto"):
+            cmd += ["-o", f"print-color-mode={color}"]
+            if color == "color":
+                cmd += ["-o", "ColorModel=RGB"]
+            elif color == "monochrome":
+                cmd += ["-o", "ColorModel=Gray"]
+
+        cmd += ["-o", f"sides={sides}"]
+        # dynamic lpoptions - pass as -o Key=Value (avoid duplicates we set)
+        skip = {"PageSize", "print-scaling", "sides", "ColorModel", "cupsPrintQuality", "print-quality", "print-color-mode"}
+        for k, sel in self.opt_widgets.items():
+            if k in skip:
+                continue
+            val = sel.value
+            if val is None or val == "" or val == "None":
+                # Some PPDs use None literal; keep it
+                pass
+            cmd += ["-o", f"{k}={val}"]
+        cmd.append(str(pdf))
+        return cmd, ""
+
+    def update_cmd_preview(self) -> None:
+        try:
+            cmd, err = self.build_command()
+            if err:
+                self.query_one("#cmd_preview", Static).update(f"[errore] {err}")
+            else:
+                self.query_one("#cmd_preview", Static).update(" ".join(shlex.quote(c) for c in cmd))
+        except Exception as e:
+            try:
+                self.query_one("#cmd_preview", Static).update(f"[preview error] {e}")
+            except Exception:
+                pass
+
+    @on(Select.Changed)
+    @on(Input.Changed)
+    def on_any_setting(self) -> None:
+        self.update_cmd_preview()
+
+    @on(Button.Pressed, "#print_btn")
+    def on_print_btn(self) -> None:
+        self.run_worker(self.do_print(), exclusive=True, group="print")
+
+    async def do_print(self) -> None:
+        cmd, err = self.build_command()
+        if err:
+            self.app_log(f"Errore: {err}")
+            self.notify(err, severity="error")
+            return
+        pdf = self.selected_pdf
+        info = pdf_info(pdf) if pdf else {}
+        warn = ""
+        ps = info.get("Page size", "")
+        if ps and "A4" not in ps:
+            warn = f"\nATTENZIONE: il PDF non è A4 ({ps})."
+        msg = f"Stampante: {self.printer_name}\nFile: {pdf}\n{warn}\n\nComando:\n{' '.join(shlex.quote(c) for c in cmd)}"
+        ok = await self.push_screen_wait(ConfirmScreen(msg, "Conferma stampa"))
+        if not ok:
+            self.app_log("Stampa annullata dall'utente")
+            return
+        self.app_log(f"Invio: {' '.join(shlex.quote(c) for c in cmd)}")
+        r = await asyncio.to_thread(run, cmd, 20)
+        if r.returncode != 0:
+            self.app_log(f"ERRORE lp rc={r.returncode}: {short(r.stdout + r.stderr, 300)}")
+            diag = await asyncio.to_thread(collect_diagnostics, self.printer_name, "")
+            self.query_one("#diag", Static).update(diag)
+            self.notify("Stampa fallita: vedi Diagnostica", severity="error")
+            return
+        out = (r.stdout or r.stderr).strip()
+        m = re.search(r"([A-Za-z0-9_.-]+-\d+)", out)
+        job_id = m.group(1) if m else "?"
+        js = JobState(job_id=job_id, printer=self.printer_name, file=str(pdf), command=cmd, status="inviato")
+        self.jobs[job_id] = js
+        self.app_log(f"Job inviato: {job_id} — {out}")
+        self.notify(f"Job inviato: {job_id}")
+        self.watch_job(job_id)
+        await self.refresh_all()
+        self.update_tables()
+
+    @work(exclusive=False, thread=True)
+    def watch_job(self, job_id: str) -> None:
+        js = self.jobs.get(job_id)
+        if not js:
+            return
+        printer = js.printer
+        for _ in range(60 * 30 // 3):  # ~30 min, poll 3s
+            inq = job_in_queue(printer, job_id)
+            done = job_completed(printer, job_id)
+            diag = collect_diagnostics(printer, job_id)
+            js.diagnostics = diag
+            if done and not inq:
+                js.status = "completato"
+                js.done = True
+                self.call_from_thread(self._job_update, js, "completato")
+                return
+            if not inq and not done:
+                js.status = "non in coda"
+                # keep watching briefly; could be canceled or finished quickly
+            else:
+                js.status = "in coda"
+            self.call_from_thread(self._job_update, js, js.status)
+            time.sleep(3)
+        js.status = "timeout monitor"
+        js.done = True
+        self.call_from_thread(self._job_update, js, js.status)
+
+    def _job_update(self, js: JobState, status: str) -> None:
+        self.app_log(f"Job {js.job_id}: {status}")
+        try:
+            self.query_one("#diag", Static).update(js.diagnostics or collect_diagnostics(js.printer, js.job_id))
+        except Exception:
+            pass
+
+    async def auto_tick(self) -> None:
+        if not self.auto_refresh:
+            return
+        # light refresh in background - no PDF rescan, no option rebuild
+        try:
+            await asyncio.to_thread(self._refresh_printers_sync)
+            self.update_tables()
+            self.update_cmd_preview()
+            if self.printer_name:
+                jid = self.current_job_id() or ""
+                diag = await asyncio.to_thread(collect_diagnostics, self.printer_name, jid)
+                try:
+                    self.query_one("#diag", Static).update(diag)
+                except Exception:
+                    pass
+        except Exception as e:
+            self.app_log(f"Refresh: {e}")
+
+
+# ----------------------------- CLI -----------------------------
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog='linux-tui-print', description='Modern TUI for printing PDFs on CUPS (CUPS/IPP printers)')
+    ap.add_argument("pdf", nargs="?", help="PDF da pre-selezionare")
+    ap.add_argument("--version", action="version", version=f"linux-tui-print {VERSION}")
+    args = ap.parse_args()
+
+    missing = [c for c in ["lp", "lpstat", "lpoptions", "cancel"] if not have(c)]
+    if missing:
+        print(f"Comandi mancanti: {', '.join(missing)}. Installa CUPS.", file=sys.stderr)
+        return 1
+    pdf = args.pdf
+    if pdf:
+        p = Path(pdf).expanduser()
+        if not p.exists():
+            print(f"File non trovato: {pdf}", file=sys.stderr)
+            return 1
+        pdf = str(p.resolve())
+    app = PrintApp(initial_pdf=pdf)
+    app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

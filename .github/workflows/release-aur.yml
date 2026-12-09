@@ -1,0 +1,83 @@
+name: Release and AUR
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  github-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+
+  aur-publish:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    needs: github-release
+    env:
+      PKGNAME: linux-tui-print
+      AUR_REPO: ssh://aur@aur.archlinux.org/linux-tui-print.git
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install tools
+        run: pacman -Syu --noconfirm git openssh
+
+      - name: Prepare builder user
+        run: |
+          useradd -m builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Set version from tag
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "TAG=$TAG" >> $GITHUB_ENV
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          sed -i "s/^pkgver=.*/pkgver=${VERSION}/" PKGBUILD
+          sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+
+      - name: Update checksums and .SRCINFO
+        run: |
+          su builder -c "cd '$GITHUB_WORKSPACE' && updpkgsums"
+          su builder -c "cd '$GITHUB_WORKSPACE' && makepkg --printsrcinfo > .SRCINFO"
+          echo '--- .SRCINFO ---'
+          cat .SRCINFO
+
+      - name: Push to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "AUR_SSH_PRIVATE_KEY secret not set; skipping AUR push."
+            exit 0
+          fi
+          mkdir -p /root/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > /root/.ssh/aur
+          chmod 600 /root/.ssh/aur
+          ssh-keyscan aur.archlinux.org >> /root/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i /root/.ssh/aur -o StrictHostKeyChecking=yes"
+
+          git clone "$AUR_REPO" /tmp/aur-repo || (mkdir -p /tmp/aur-repo && cd /tmp/aur-repo && git init -b master && git remote add origin "$AUR_REPO")
+          cd /tmp/aur-repo
+          # ensure master branch
+          git checkout -B master
+          cp "$GITHUB_WORKSPACE/PKGBUILD" "$GITHUB_WORKSPACE/.SRCINFO" .
+          # include license/readme for convenience (not required by AUR, but harmless in repo? better keep minimal)
+          # AUR should contain PKGBUILD/.SRCINFO and small local sources only; we keep only those.
+          git add PKGBUILD .SRCINFO
+          git config user.name "blacksoulgem95"
+          git config user.email "sofia@vicedominisoftworks.com"
+          git commit -m "Update to ${TAG}" || echo "No changes to commit"
+          git push origin master

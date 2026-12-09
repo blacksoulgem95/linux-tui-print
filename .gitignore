@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.eggs/
+build/
+dist/
+pkg/
+src/
+*.pkg.tar*
+*.log
+.SRCINFO.local
