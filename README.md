@@ -11,6 +11,12 @@ Built with [Textual](https://textual.textualize.io/). It lets you pick a PDF and
 - Print settings: copies, page ranges, scale, color/mono, duplex, CUPS quality
 - Dynamic printer options loaded from the driver (`lpoptions -l`), so printer-specific options are exposed
 - Live `lp` command preview before printing
+- Print safety checks:
+  - estimated sheets and raster size (`pages × copies`, dpi, color) shown before printing
+  - extra confirmation for very large jobs (CUPS printers cancel oversized jobs with `canceled-at-device`)
+  - quality choices restricted to what the driver actually supports
+  - page ranges validated against the PDF page count
+  - no conflicting `Duplex`/`sides` options
 - Job monitoring, cancel active job, diagnostics/log tabs (CUPS state, queue, error log tail)
 
 ## Requirements

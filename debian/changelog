@@ -1,5 +1,8 @@
-linux-tui-print (0.1.0-1) unstable; urgency=medium
+linux-tui-print (0.1.1-1) unstable; urgency=medium
 
-  * Initial release.
+  * Print safety protections: estimate sheets/raster size, double confirmation
+    for very large jobs, restrict CUPS quality to driver-supported values,
+    drop conflicting Duplex option (sides is authoritative), validate page
+    ranges against PDF page count.
 
- -- Sofia Vicedomini <sofia@vicedominisoftworks.com>  Wed, 09 Dec 2026 18:00:00 +0100
+ -- Sofia Vicedomini <sofia@vicedominisoftworks.com>  Sun, 13 Dec 2026 21:55:00 +0100

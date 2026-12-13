@@ -38,7 +38,7 @@ from textual.widgets import (
     TabPane,
 )
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 # ----------------------------- shell helpers -----------------------------
 
@@ -168,11 +168,14 @@ def parse_lpoptions(printer: str) -> list[OptionGroup]:
     return groups
 
 
+IPP_ATTRS_TEST = "/usr/share/cups/ipptool/get-printer-attributes.test"
+
+
 def ipptool_attr(printer: str, attr: str) -> str:
-    if not have("ipptool"):
+    if not have("ipptool") or not Path(IPP_ATTRS_TEST).exists():
         return ""
     uri = f"ipp://localhost/printers/{printer.replace(' ', '%20')}"
-    p = run(["ipptool", "-T", "3", "-tv", uri, "get-printer-attributes.test"], timeout=5)
+    p = run(["ipptool", "-T", "3", "-tv", uri, IPP_ATTRS_TEST], timeout=5)
     for ln in p.stdout.splitlines():
         if attr in ln and "=" in ln:
             return ln.split("=", 1)[1].strip()
@@ -187,6 +190,51 @@ def pdf_info(path: Path) -> dict[str, str]:
             k, v = ln.split(":", 1)
             info[k.strip()] = v.strip()
     return info
+
+
+# IPP print-quality: 3=draft, 4=normal, 5=high
+QUALITY_NUMS = {"draft": 3, "normal": 4, "high": 5}
+QUALITY_NAMES = {3: "Draft", 4: "Normal", 5: "High"}
+
+
+def parse_page_spec(spec: str, total: int) -> tuple[int, str]:
+    """Conta le pagine di uno spec tipo '1-3,5'. Vuoto = tutte. Ritorna (n, errore)."""
+    spec = (spec or "").strip()
+    if not spec:
+        return (total, "")
+    try:
+        count = 0
+        for part in spec.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                a, b = part.split("-", 1)
+                start, end = int(a), int(b)
+            else:
+                start = end = int(part)
+            if start < 1 or end < start:
+                return 0, f"intervallo pagine non valido: {part}"
+            if total and end > total:
+                return 0, f"pagina {end} oltre il totale del PDF ({total})"
+            count += end - start + 1
+    except ValueError:
+        return 0, f"formato pagine non valido: {spec}"
+    return count, ""
+
+
+def raster_size_mb(sheets: int, dpi: int, color: bool) -> float:
+    """Stima dei MB di raster (8 bit/canale) per A4 a una certa risoluzione."""
+    w = 595 / 72 * dpi
+    h = 842 / 72 * dpi
+    channels = 3 if color else 1
+    return sheets * w * h * channels / 1_000_000
+
+
+def human_mb(mb: float) -> str:
+    if mb >= 1000:
+        return f"{mb / 1000:.1f} GB"
+    return f"{mb:.0f} MB"
 
 
 def collect_diagnostics(printer: str, job: str = "") -> str:
@@ -353,12 +401,13 @@ class PrintApp(App[None]):
                                 yield Label("Fronte/retro")
                                 yield Select([("Solo fronte", "one-sided"), ("Lato lungo", "two-sided-long-edge"), ("Lato corto", "two-sided-short-edge")], value="one-sided", id="sides")
                             with Horizontal(classes="row"):
-                                yield Label("Qualità CUPS")
-                                yield Select([("High (4)", "4"), ("Normal (3)", "3"), ("Draft (2)", "2"), ("Default driver", "default")], value="3", id="quality")
+                                yield Label("Qualità")
+                                yield Select([("Normal", "normal"), ("Default driver", "default")], value="normal", id="quality")
                             yield Label("Opzioni stampante (da lpoptions)", classes="pane-title")
                             yield Container(id="dynamic_opts")
                             yield Label("Comando lp", classes="pane-title")
                             yield Static("", id="cmd_preview")
+                            yield Label("", id="estimate", classes="small")
                             with Horizontal(id="actions"):
                                 yield Button("Stampa", id="print_btn", variant="primary")
                                 yield Button("Aggiorna", id="refresh_btn")
@@ -410,6 +459,14 @@ class PrintApp(App[None]):
             self.update_cmd_preview()
         except Exception as e:
             self.app_log(f"Opzioni: {e}")
+        if self.printer_name:
+            try:
+                # prefetch (subprocess) fuori dal thread UI
+                await asyncio.to_thread(self.printer_dpi)
+                await asyncio.to_thread(self.supported_qualities)
+                self.update_quality_select()
+            except Exception as e:
+                self.app_log(f"Info stampante: {e}")
         if self.printer_name:
             try:
                 diag = await asyncio.to_thread(collect_diagnostics, self.printer_name, self.current_job_id() or "")
@@ -511,9 +568,12 @@ class PrintApp(App[None]):
         except Exception as e:
             self.app_log(f"Errore lettura opzioni: {e}")
             return
-        priority = ["PageSize", "MediaType", "InputSlot", "Duplex", "ColorModel", "cupsPrintQuality", "OutputBin", "Resolution", "print-scaling"]
+        priority = ["PageSize", "MediaType", "InputSlot", "ColorModel", "cupsPrintQuality", "OutputBin", "Resolution", "print-scaling"]
+        # "Duplex" è ridondante: il fronte/retro lo gestiamo con `sides` (evita opzioni in conflitto)
+        groups = [g for g in groups if g.key != "Duplex"]
         groups.sort(key=lambda g: (priority.index(g.key) if g.key in priority else 999, g.label.lower()))
         self.option_groups = groups
+        self.update_quality_select()
         try:
             cont = self.query_one("#dynamic_opts", Container)
         except Exception:
@@ -532,6 +592,112 @@ class PrintApp(App[None]):
             row = Horizontal(Label(g.label[:28]), sel, classes="row")
             cont.mount(row)
             self.opt_widgets[g.key] = sel
+
+    def supported_qualities(self) -> list[str]:
+        """Qualità realmente offerte dal driver/stampante (nomi lowercase)."""
+        cache = getattr(self, "_quality_cache", {})
+        if self.printer_name in cache:
+            return cache[self.printer_name]
+        found: list[str] = []
+        for g in self.option_groups:
+            if g.key == "cupsPrintQuality":
+                found = [c.lower() for c in g.choices if c.lower() in QUALITY_NUMS]
+                break
+        if not found:
+            raw = ipptool_attr(self.printer_name, "print-quality-supported") if self.printer_name else ""
+            for tok in re.findall(r"[a-z]+", (raw or "").lower()):
+                if tok in QUALITY_NUMS and tok not in found:
+                    found.append(tok)
+            for num in re.findall(r"\b([345])\b", raw or ""):
+                name = QUALITY_NAMES[int(num)].lower()
+                if name not in found:
+                    found.append(name)
+        cache[self.printer_name] = found
+        self._quality_cache = cache
+        return found
+
+    def update_quality_select(self) -> None:
+        """Mostra solo le qualità supportate: evita valori ignorati dal driver."""
+        try:
+            sel = self.query_one("#quality", Select)
+        except Exception:
+            return
+        supported = self.supported_qualities()
+        names = supported or ["draft", "normal", "high"]
+        options = [(f"{QUALITY_NAMES[QUALITY_NUMS[q]]} ({QUALITY_NUMS[q]})", q) for q in names]
+        options.append(("Default driver", "default"))
+        valid = set(names) | {"default"}
+        current = sel.value if isinstance(sel.value, str) else ""
+        if current not in valid:
+            current = names[0]
+        try:
+            sel.set_options(options)
+            sel.value = current
+        except Exception:
+            pass
+        if supported == ["normal"]:
+            self.app_log("Qualità: il driver supporta solo Normal (600 dpi)")
+
+    def printer_dpi(self) -> int:
+        if not self.printer_name:
+            return 600
+        cache = getattr(self, "_dpi_cache", {})
+        if self.printer_name in cache:
+            return cache[self.printer_name]
+        dpi = 600
+        raw = ipptool_attr(self.printer_name, "printer-resolution-default")
+        m = re.search(r"(\d+)\s*dpi", raw or "")
+        if m:
+            dpi = int(m.group(1))
+        cache[self.printer_name] = dpi
+        self._dpi_cache = cache
+        return dpi
+
+    def cached_pdf_info(self, pdf: Path) -> dict[str, str]:
+        try:
+            st = pdf.stat()
+            key = f"{pdf}:{st.st_mtime_ns}:{st.st_size}"
+        except Exception:
+            return {}
+        cache = getattr(self, "_pdf_info_cache", {})
+        if key not in cache:
+            cache = {key: pdf_info(pdf)}
+        self._pdf_info_cache = cache
+        return cache[key]
+
+    def estimate_job(self) -> tuple[int, float, str]:
+        """(fogli, MB raster, testo). Il testo inizia con '!' se i dati non sono validi."""
+        if not self.selected_pdf:
+            return 0, 0.0, ""
+        try:
+            copies = int(self.query_one("#copies", Input).value.strip() or "1")
+        except ValueError:
+            copies = 1
+        copies = max(1, copies)
+        info = self.cached_pdf_info(self.selected_pdf)
+        pages_txt = str(info.get("Pages") or "")
+        total = int(pages_txt) if pages_txt.isdigit() else 0
+        spec = self.query_one("#pages", Input).value.strip()
+        count, err = parse_page_spec(spec, total)
+        if err:
+            return 0, 0.0, f"! {err}"
+        color = str(self.query_one("#color_mode", Select).value) != "monochrome"
+        dpi = self.printer_dpi()
+        sheets = count * copies
+        mb = raster_size_mb(sheets, dpi, color)
+        txt = (
+            f"{count} pagine × {copies} cop{'ia' if copies == 1 else 'ie'} = "
+            f"{sheets} {'foglio' if sheets == 1 else 'fogli'} · "
+            f"~{human_mb(mb)} raster ({dpi} dpi, {'colore' if color else 'mono'})"
+        )
+        return sheets, mb, txt
+
+    def update_estimate(self) -> None:
+        try:
+            _sheets, _mb, txt = self.estimate_job()
+            self.query_one("#estimate", Label).update(txt)
+        except Exception:
+            pass
 
     def update_tables(self) -> None:
         try:
@@ -651,6 +817,13 @@ class PrintApp(App[None]):
         pages = self.query_one("#pages", Input).value.strip()
         if pages and not re.fullmatch(r"[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*", pages):
             return [], "Formato pagine non valido (es. 1-3,5)"
+        if pages:
+            info = self.cached_pdf_info(pdf)
+            ptxt = str(info.get("Pages") or "")
+            total = int(ptxt) if ptxt.isdigit() else 0
+            _n, perr = parse_page_spec(pages, total)
+            if perr:
+                return [], perr
         scale = self.query_one("#scale", Select).value
         color = self.query_one("#color_mode", Select).value
         sides = self.query_one("#sides", Select).value
@@ -660,11 +833,11 @@ class PrintApp(App[None]):
         if pages:
             cmd += ["-P", pages]
         cmd += ["-o", "media=A4", "-o", "job-sheets=none,none", "-o", f"print-scaling={scale}"]
-        if quality != "default":
-            cmd += ["-o", f"print-quality={quality}"]
-            qname = {'4': 'High', '3': 'Normal', '2': 'Draft'}.get(str(quality))
-            if qname:
-                cmd += ["-o", f"cupsPrintQuality={qname}"]
+        if quality not in (None, "", "default") and isinstance(quality, str):
+            qn = quality.lower()
+            if qn not in QUALITY_NUMS:
+                return [], f"Qualità non supportata: {quality}"
+            cmd += ["-o", f"print-quality={QUALITY_NUMS[qn]}", "-o", f"cupsPrintQuality={QUALITY_NAMES[QUALITY_NUMS[qn]]}"]
         if color in ("color", "monochrome", "auto"):
             cmd += ["-o", f"print-color-mode={color}"]
             if color == "color":
@@ -674,7 +847,7 @@ class PrintApp(App[None]):
 
         cmd += ["-o", f"sides={sides}"]
         # dynamic lpoptions - pass as -o Key=Value (avoid duplicates we set)
-        skip = {"PageSize", "print-scaling", "sides", "ColorModel", "cupsPrintQuality", "print-quality", "print-color-mode"}
+        skip = {"PageSize", "print-scaling", "sides", "Duplex", "ColorModel", "cupsPrintQuality", "print-quality", "print-color-mode"}
         for k, sel in self.opt_widgets.items():
             if k in skip:
                 continue
@@ -698,6 +871,7 @@ class PrintApp(App[None]):
                 self.query_one("#cmd_preview", Static).update(f"[preview error] {e}")
             except Exception:
                 pass
+        self.update_estimate()
 
     @on(Select.Changed)
     @on(Input.Changed)
@@ -715,16 +889,45 @@ class PrintApp(App[None]):
             self.notify(err, severity="error")
             return
         pdf = self.selected_pdf
-        info = pdf_info(pdf) if pdf else {}
+        info = self.cached_pdf_info(pdf) if pdf else {}
+        sheets, est_mb, est = self.estimate_job()
+        if est.startswith("!"):
+            err = est[1:].strip()
+            self.app_log(f"Errore: {err}")
+            self.notify(err, severity="error")
+            return
         warn = ""
         ps = info.get("Page size", "")
         if ps and "A4" not in ps:
-            warn = f"\nATTENZIONE: il PDF non è A4 ({ps})."
-        msg = f"Stampante: {self.printer_name}\nFile: {pdf}\n{warn}\n\nComando:\n{' '.join(shlex.quote(c) for c in cmd)}"
+            warn += f"\nATTENZIONE: il PDF non è A4 ({ps})."
+        big = sheets > 150 or est_mb > 8000
+        if big:
+            warn += (
+                "\n\n⚠ JOB MOLTO GRANDE\n"
+                "Su questa stampante i job enormi vengono annullati dal dispositivo\n"
+                "('canceled-at-device') e stampano solo le prime pagine.\n"
+                "Riduci copie/qualità oppure stampa a blocchi (es. pagine 1-10)."
+            )
+        elif sheets > 50 or est_mb > 1000:
+            warn += f"\n\nNota: job grande (~{human_mb(est_mb)}), la stampa richiederà diversi minuti."
+        msg = (
+            f"Stampante: {self.printer_name}\nFile: {pdf}\n{est}\n{warn}"
+            f"\n\nComando:\n{' '.join(shlex.quote(c) for c in cmd)}"
+        )
         ok = await self.push_screen_wait(ConfirmScreen(msg, "Conferma stampa"))
         if not ok:
             self.app_log("Stampa annullata dall'utente")
             return
+        if big:
+            ok2 = await self.push_screen_wait(
+                ConfirmScreen(
+                    f"Job da {sheets} fogli / ~{human_mb(est_mb)} di raster.\nSei sicuro?",
+                    "Job molto grande",
+                )
+            )
+            if not ok2:
+                self.app_log("Stampa annullata dall'utente (job troppo grande)")
+                return
         self.app_log(f"Invio: {' '.join(shlex.quote(c) for c in cmd)}")
         r = await asyncio.to_thread(run, cmd, 20)
         if r.returncode != 0:
