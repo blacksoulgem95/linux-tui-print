@@ -38,7 +38,7 @@ from textual.widgets import (
     TabPane,
 )
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 
 # ----------------------------- shell helpers -----------------------------
 
@@ -237,6 +237,45 @@ def human_mb(mb: float) -> str:
     return f"{mb:.0f} MB"
 
 
+def job_history_line(printer: str, job: str) -> str:
+    """Cerca il job in not-completed e completed; torna una riga descrittiva o ''."""
+    if not job:
+        return ""
+    for flag in ("not-completed", "completed"):
+        r = run(["lpstat", "-W", flag, "-o", printer], timeout=4)
+        for ln in r.stdout.splitlines():
+            if job in ln and ln.strip():
+                return ln.strip()
+    r = run(["lpstat", "-o", printer], timeout=4)
+    for ln in r.stdout.splitlines():
+        if job in ln and ln.strip():
+            return ln.strip()
+    return ""
+
+
+def job_state_reason(printer: str, job: str) -> str:
+    """Legge job-state e job-state-reasons via ipptool (best effort)."""
+    if not job or not have("ipptool"):
+        return ""
+    m = re.search(r"-(\d+)$", job)
+    if not m:
+        return ""
+    job_uri = f"ipp://localhost/jobs/{m.group(1)}"
+    test = "/usr/share/cups/ipptool/get-job-attributes.test"
+    if not Path(test).exists():
+        return ""
+    p = run(["ipptool", "-T", "2", "-tv", job_uri, test], timeout=5)
+    reason = state = ""
+    for ln in p.stdout.splitlines():
+        s = ln.strip()
+        if s.startswith("job-state (enum)") and "=" in s:
+            state = s.split("=", 1)[1].strip()
+        if s.startswith("job-state-reasons (") and "=" in s:
+            reason = s.split("=", 1)[1].strip()
+    bits = [b for b in (state, reason) if b]
+    return " / ".join(bits)
+
+
 def collect_diagnostics(printer: str, job: str = "") -> str:
     parts = []
     pstate = run(["lpstat", "-p", printer])
@@ -282,6 +321,7 @@ class JobState:
     status: str = "inviato"
     diagnostics: str = ""
     done: bool = False
+    notified: bool = False
 
 
 def job_in_queue(printer: str, job_id: str) -> bool:
@@ -292,6 +332,37 @@ def job_in_queue(printer: str, job_id: str) -> bool:
 def job_completed(printer: str, job_id: str) -> bool:
     p = run(["lpstat", "-W", "completed", "-o", printer])
     return any(job_id in ln for ln in p.stdout.splitlines())
+
+
+def notify_os(title: str, body: str) -> None:
+    """Notifica desktop best-effort (non blocca, non fallisce la TUI)."""
+    body = short((body or "").replace("\n", " — "), 240)
+    title = short(title or "linux-tui-print", 80)
+    try:
+        if have("notify-send"):
+            subprocess.Popen(
+                ["notify-send", "-a", "linux-tui-print", title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+        # fallback: freedesktop notification via gdbus
+        if have("gdbus"):
+            subprocess.Popen(
+                [
+                    "gdbus", "call", "--session",
+                    "--dest", "org.freedesktop.Notifications",
+                    "--object-path", "/org/freedesktop/Notifications",
+                    "--method", "org.freedesktop.Notifications.Notify",
+                    "linux-tui-print", "0", "printer", title, body, "[]", "{}", "5000",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    except Exception:
+        pass
 
 
 # ----------------------------- UI widgets -----------------------------
@@ -934,7 +1005,9 @@ class PrintApp(App[None]):
             self.app_log(f"ERRORE lp rc={r.returncode}: {short(r.stdout + r.stderr, 300)}")
             diag = await asyncio.to_thread(collect_diagnostics, self.printer_name, "")
             self.query_one("#diag", Static).update(diag)
-            self.notify("Stampa fallita: vedi Diagnostica", severity="error")
+            msg = short(r.stdout + r.stderr, 220) or "vedi Diagnostica"
+            self.notify(f"Stampa fallita: {msg}", severity="error", title="Stampa fallita")
+            notify_os("Stampa fallita", msg)
             return
         out = (r.stdout or r.stderr).strip()
         m = re.search(r"([A-Za-z0-9_.-]+-\d+)", out)
@@ -953,21 +1026,49 @@ class PrintApp(App[None]):
         if not js:
             return
         printer = js.printer
+        missing = 0
         for _ in range(60 * 30 // 3):  # ~30 min, poll 3s
             inq = job_in_queue(printer, job_id)
-            done = job_completed(printer, job_id)
+            reason = job_state_reason(printer, job_id).lower()
+            line = job_history_line(printer, job_id).lower()
             diag = collect_diagnostics(printer, job_id)
             js.diagnostics = diag
-            if done and not inq:
-                js.status = "completato"
+
+            terminal = None
+            if "canceled" in reason or "abort" in reason or "cancel" in line or "annull" in line:
+                terminal = ("annullato", True)
+            elif "completed" in reason or "completed-successfully" in reason:
+                terminal = ("completato", True)
+            elif "job-completed" in reason:
+                terminal = ("completato", True)
+            elif "stopped" in reason or "failed" in reason or "error" in reason or "error" in line:
+                terminal = ("fallito", True)
+
+            if terminal:
+                js.status = terminal[0]
                 js.done = True
-                self.call_from_thread(self._job_update, js, "completato")
+                self.call_from_thread(self._job_update, js, js.status)
                 return
-            if not inq and not done:
-                js.status = "non in coda"
-                # keep watching briefly; could be canceled or finished quickly
-            else:
+
+            if inq:
+                missing = 0
                 js.status = "in coda"
+            else:
+                missing += 1
+                # job scomparso dalla coda: dai a CUPS un attimo per registrare lo stato
+                if missing >= 4:
+                    # nessuna traccia chiara: usa history come fallback
+                    if line:
+                        if "cancel" in line or "annull" in line:
+                            js.status = "annullato"
+                        else:
+                            js.status = "completato"
+                        js.done = True
+                        self.call_from_thread(self._job_update, js, js.status)
+                        return
+                    js.status = "non in coda"
+                else:
+                    js.status = "in coda (aggiornamento stato...)"
             self.call_from_thread(self._job_update, js, js.status)
             time.sleep(3)
         js.status = "timeout monitor"
@@ -980,6 +1081,29 @@ class PrintApp(App[None]):
             self.query_one("#diag", Static).update(js.diagnostics or collect_diagnostics(js.printer, js.job_id))
         except Exception:
             pass
+        if js.done and not js.notified:
+            js.notified = True
+            reason = job_state_reason(js.printer, js.job_id)
+            line = job_history_line(js.printer, js.job_id)
+            label = Path(js.file).name if js.file else js.job_id
+            text = f"{js.job_id} ({label})"
+            r = (reason or "").lower()
+            l = (line or "").lower()
+            if "completed" in r or "completed-successfully" in r:
+                title, body, sev = "Stampa completata", text, "information"
+            elif "canceled" in r or "abort" in r or "cancel" in l or "annull" in l:
+                detail = reason or short(line, 120) or "annullato"
+                title, body, sev = "Stampa annullata", f"{text}\n{detail}", "warning"
+            elif "failed" in r or "stopped" in r or "error" in r:
+                detail = reason or short(line, 120) or "errore"
+                title, body, sev = "Stampa fallita", f"{text}\n{detail}", "error"
+            elif status == "completato":
+                title, body, sev = "Stampa completata", text, "information"
+            else:
+                detail = reason or short(line, 120) or status
+                title, body, sev = "Stampa terminata", f"{text}\n{detail}", "warning"
+            self.notify(f"{title}: {body}", title=title, severity=sev, timeout=12)
+            notify_os(title, body)
 
     async def auto_tick(self) -> None:
         if not self.auto_refresh:

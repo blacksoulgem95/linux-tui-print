@@ -18,6 +18,7 @@ Built with [Textual](https://textual.textualize.io/). It lets you pick a PDF and
   - page ranges validated against the PDF page count
   - no conflicting `Duplex`/`sides` options
 - Job monitoring, cancel active job, diagnostics/log tabs (CUPS state, queue, error log tail)
+- Notifications when a job completes, is canceled or fails: in-app popup and desktop notification (`notify-send`/`gdbus`)
 
 ## Requirements
 

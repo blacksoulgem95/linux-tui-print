@@ -1,8 +1,7 @@
-linux-tui-print (0.1.1-1) unstable; urgency=medium
+linux-tui-print (0.1.2-1) unstable; urgency=medium
 
-  * Print safety protections: estimate sheets/raster size, double confirmation
-    for very large jobs, restrict CUPS quality to driver-supported values,
-    drop conflicting Duplex option (sides is authoritative), validate page
-    ranges against PDF page count.
+  * Notify on job completion, cancellation and failure: Textual notification
+    plus desktop notification via notify-send/gdbus.
+  * Track real CUPS job state (ipptool) and distinguish completed/canceled/failed.
 
- -- Sofia Vicedomini <sofia@vicedominisoftworks.com>  Sun, 13 Dec 2026 21:55:00 +0100
+ -- Sofia Vicedomini <sofia@vicedominisoftworks.com>  Mon, 14 Dec 2026 10:10:00 +0100
