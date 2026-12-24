@@ -38,7 +38,7 @@ from textual.widgets import (
     TabPane,
 )
 
-VERSION = "0.1.2"
+VERSION = "0.1.4"
 
 # ----------------------------- shell helpers -----------------------------
 
@@ -85,20 +85,23 @@ class OptionGroup:
 
 
 def list_printers() -> list[PrinterInfo]:
-    names: list[str] = []
+    # lpstat -e elenca anche stampanti di rete scoperte via DNS-SD ma NON configurate
+    # in CUPS: filtriamo solo quelle presenti in lpstat -p (code reali).
     p = run(["lpstat", "-e"], timeout=3)
-    if p.returncode == 0 and p.stdout.strip():
-        names = [l.strip() for l in p.stdout.splitlines() if l.strip()]
+    candidates = [l.strip() for l in p.stdout.splitlines() if l.strip()]
+    ps = run(["lpstat", "-p"], timeout=3)
+    names = [
+        n for n in candidates
+        if re.search(r"(?<![A-Za-z0-9_-])" + re.escape(n) + r"(?![A-Za-z0-9_-])", ps.stdout)
+    ]
     if not names:
-        p = run(["lpstat", "-p"], timeout=3)
-        names = re.findall(r"^printer\s+(\S+)", p.stdout, re.M)
+        names = re.findall(r"^printer\s+(\S+)", ps.stdout, re.M)
     default = ""
     d = run(["lpstat", "-d"], timeout=3)
     m = re.search(r":\s*(.+)$", d.stdout.strip(), re.M)
     if m:
         default = m.group(1).strip()
     printers = [PrinterInfo(name=n, is_default=(n == default)) for n in names]
-    ps = run(["lpstat", "-p"], timeout=3)
     pa_all = run(["lpstat", "-a"], timeout=3)
     for pr in printers:
         line = ""
@@ -412,6 +415,7 @@ class PrintApp(App[None]):
     #confirm-actions { margin-top: 1; }
     #confirm-actions Button { margin-right: 1; }
     .small { color: $text-muted; }
+    .warn { color: $error; text-style: bold; }
     """
 
     BINDINGS = [
@@ -450,6 +454,7 @@ class PrintApp(App[None]):
                 yield Label("Stampanti", classes="pane-title")
                 yield DataTable(id="printer_table")
                 yield Label("", id="printer_meta", classes="small")
+                yield Label("", id="printer_warn", classes="warn")
 
             with Vertical(id="right"):
                 with TabbedContent(id="tabs"):
@@ -784,10 +789,16 @@ class PrintApp(App[None]):
 
         try:
             meta = ""
+            pwarn = ""
             cur = next((p for p in self.printers if p.name == self.printer_name), None)
             if cur:
                 meta = f"URI: {short(cur.device_uri, 90)}"
+                if not cur.enabled:
+                    pwarn = f"⚠ {cur.name} DISABILITATA — sudo cupsenable {cur.name}"
+                elif not cur.accepting:
+                    pwarn = f"⚠ {cur.name} NON ACCETTA JOB — sudo cupsaccept {cur.name}"
             self.query_one("#printer_meta", Label).update(meta)
+            self.query_one("#printer_warn", Label).update(pwarn)
         except Exception:
             pass
 
@@ -968,6 +979,16 @@ class PrintApp(App[None]):
             self.notify(err, severity="error")
             return
         warn = ""
+        cur = next((p for p in self.printers if p.name == self.printer_name), None)
+        if cur and not cur.enabled:
+            warn += (
+                f"\n\n⚠ STAMPANTE DISABILITATA ({self.printer_name}): il job resterà in coda.\n"
+                f"Riabilitala con: sudo cupsenable {self.printer_name}"
+            )
+            self.notify(f"{self.printer_name} è disabilitata: il job resterà in coda", severity="warning")
+        elif cur and not cur.accepting:
+            warn += f"\n\n⚠ {self.printer_name} NON ACCETTA JOB: sudo cupsaccept {self.printer_name}"
+            self.notify(f"{self.printer_name} non accetta job", severity="warning")
         ps = info.get("Page size", "")
         if ps and "A4" not in ps:
             warn += f"\nATTENZIONE: il PDF non è A4 ({ps})."
