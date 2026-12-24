@@ -8,7 +8,7 @@ Built with [Textual](https://textual.textualize.io/). It lets you pick a PDF and
 
 - CUPS printer picker (auto-refresh) with status/queue info (configured queues only, with disabled/not-accepting warnings)
 - PDF picker (scan folder + common locations) with filter
-- Print settings: copies, page ranges, scale, color/mono, duplex, CUPS quality
+- Print settings: copies, page ranges, scale, color/mono, duplex (long/short edge), CUPS quality, dedicated **Cassetto (InputSlot)** and **Tipo carta (MediaType)** selectors populated from the printer driver (e.g. cassette, cartoncino/coated)
 - Dynamic printer options loaded from the driver (`lpoptions -l`), so printer-specific options are exposed
 - Live `lp` command preview before printing
 - Print safety checks:

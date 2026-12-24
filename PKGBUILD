@@ -1,7 +1,7 @@
 # Maintainer: Sofia Vicedomini (blacksoulgem95) <sofia@vicedominisoftworks.com>
 
 pkgname=linux-tui-print
-pkgver=0.1.4
+pkgver=0.1.6
 pkgrel=1
 pkgdesc='Modern TUI for printing PDFs on CUPS printers'
 arch=('any')

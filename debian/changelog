@@ -1,7 +1,10 @@
-linux-tui-print (0.1.4-1) unstable; urgency=medium
+linux-tui-print (0.1.6-1) unstable; urgency=medium
 
-  * Show only configured CUPS queues (ignore DNS-SD discovered but unconfigured
-    printers reported by lpstat -e).
-  * Warn when the selected CUPS printer is disabled or not accepting jobs.
+  * Dedicated Cassetto (InputSlot) and Tipo carta (MediaType) selectors populated
+    from the printer driver, plus Italian labels for common trays/cardstock.
+  * Derive legacy PPD Duplex from sides for PPD-based queues ( duplex long edge
+    on cardstock ), without sending conflicting options to driverless queues.
 
- -- Sofia Vicedomini <sofia@vicedominisoftworks.com>  Thu, 24 Dec 2026 18:10:00 +0100
+  * Fix: populate Cassetto/Tipo carta from full lpoptions group list.
+
+ -- Sofia Vicedomini <sofia@vicedominisoftworks.com>  Thu, 24 Dec 2026 18:25:00 +0100

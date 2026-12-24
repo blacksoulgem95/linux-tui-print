@@ -38,7 +38,7 @@ from textual.widgets import (
     TabPane,
 )
 
-VERSION = "0.1.4"
+VERSION = "0.1.6"
 
 # ----------------------------- shell helpers -----------------------------
 
@@ -198,6 +198,24 @@ def pdf_info(path: Path) -> dict[str, str]:
 # IPP print-quality: 3=draft, 4=normal, 5=high
 QUALITY_NUMS = {"draft": 3, "normal": 4, "high": 5}
 QUALITY_NAMES = {3: "Draft", 4: "Normal", 5: "High"}
+
+INPUT_LABELS = {
+    "Auto": "Automatico", "Cassette1": "Cassetto 1", "Cassette2": "Cassetto 2",
+    "Tray1": "Cassetto 1", "Tray2": "Cassetto 2", "Manual": "Manuale",
+    "Upper": "Cassetto superiore", "Lower": "Cassetto inferiore",
+}
+MEDIA_LABELS = {
+    "Plain": "Carta normale", "Stationery": "Carta normale",
+    "Coated": "Cartoncino patinato", "CoatedBrochure": "Cartoncino patinato",
+    "CoatedMatte": "Patinato opaco", "StationeryHeavyweight": "Cartoncino pesante",
+    "StationeryBond": "Carta bond", "Com.brother.thicker": "Cartoncino spesso",
+    "Labels": "Etichette", "Envelope": "Busta", "Glossy": "Lucida",
+}
+DUPLEX_FROM_SIDES = {
+    "one-sided": "None",
+    "two-sided-long-edge": "DuplexNoTumble",
+    "two-sided-short-edge": "DuplexTumble",
+}
 
 
 def parse_page_spec(spec: str, total: int) -> tuple[int, str]:
@@ -434,6 +452,7 @@ class PrintApp(App[None]):
         self.printers: list[PrinterInfo] = []
         self.printer_name: str = ""
         self.option_groups: list[OptionGroup] = []
+        self.has_duplex_opt: bool = False
         self.opt_widgets: dict[str, Select] = {}
         self.jobs: dict[str, JobState] = {}
         self._log_lines: list[str] = []
@@ -476,6 +495,12 @@ class PrintApp(App[None]):
                             with Horizontal(classes="row"):
                                 yield Label("Fronte/retro")
                                 yield Select([("Solo fronte", "one-sided"), ("Lato lungo", "two-sided-long-edge"), ("Lato corto", "two-sided-short-edge")], value="one-sided", id="sides")
+                            with Horizontal(classes="row"):
+                                yield Label("Cassetto")
+                                yield Select([("Automatico", "Auto")], value="Auto", id="input_slot")
+                            with Horizontal(classes="row"):
+                                yield Label("Tipo carta")
+                                yield Select([("Carta normale", "Plain")], value="Plain", id="media_type")
                             with Horizontal(classes="row"):
                                 yield Label("Qualità")
                                 yield Select([("Normal", "normal"), ("Default driver", "default")], value="normal", id="quality")
@@ -644,12 +669,14 @@ class PrintApp(App[None]):
         except Exception as e:
             self.app_log(f"Errore lettura opzioni: {e}")
             return
-        priority = ["PageSize", "MediaType", "InputSlot", "ColorModel", "cupsPrintQuality", "OutputBin", "Resolution", "print-scaling"]
-        # "Duplex" è ridondante: il fronte/retro lo gestiamo con `sides` (evita opzioni in conflitto)
-        groups = [g for g in groups if g.key != "Duplex"]
+        priority = ["PageSize", "ColorModel", "cupsPrintQuality", "OutputBin", "Resolution", "print-scaling"]
+        # "Duplex" è ridondante: il fronte/retro lo gestiamo con `sides`
+        # (per le code PPD traduciamo sides -> Duplex, senza conflitti)
+        self.has_duplex_opt = any(g.key == "Duplex" for g in groups)
         groups.sort(key=lambda g: (priority.index(g.key) if g.key in priority else 999, g.label.lower()))
         self.option_groups = groups
         self.update_quality_select()
+        self.update_media_selects()
         try:
             cont = self.query_one("#dynamic_opts", Container)
         except Exception:
@@ -657,6 +684,8 @@ class PrintApp(App[None]):
         cont.remove_children()
         self.opt_widgets = {}
         for g in groups:
+            if g.key in {"Duplex", "InputSlot", "MediaType"}:
+                continue
             opts = [(c, c) for c in g.choices]
             if not opts:
                 continue
@@ -668,6 +697,29 @@ class PrintApp(App[None]):
             row = Horizontal(Label(g.label[:28]), sel, classes="row")
             cont.mount(row)
             self.opt_widgets[g.key] = sel
+
+    def _set_select_from_group(self, sel_id: str, key: str, labels: dict[str, str], fallback: str) -> None:
+        try:
+            sel = self.query_one(sel_id, Select)
+        except Exception:
+            return
+        grp = next((g for g in self.option_groups if g.key == key), None)
+        choices = grp.choices if grp else [fallback]
+        options = [(labels.get(c, c), c) for c in choices]
+        valid = set(choices)
+        cur = sel.value if isinstance(sel.value, str) else ""
+        if cur not in valid:
+            cur = grp.default if grp and grp.default in valid else (choices[0] if choices else fallback)
+        try:
+            sel.set_options(options)
+            sel.value = cur
+        except Exception:
+            pass
+
+    def update_media_selects(self) -> None:
+        """Popola Cassetto (InputSlot) e Tipo carta (MediaType) dal driver."""
+        self._set_select_from_group("#input_slot", "InputSlot", INPUT_LABELS, "Auto")
+        self._set_select_from_group("#media_type", "MediaType", MEDIA_LABELS, "Plain")
 
     def supported_qualities(self) -> list[str]:
         """Qualità realmente offerte dal driver/stampante (nomi lowercase)."""
@@ -928,8 +980,16 @@ class PrintApp(App[None]):
                 cmd += ["-o", "ColorModel=Gray"]
 
         cmd += ["-o", f"sides={sides}"]
+        if self.has_duplex_opt and sides in DUPLEX_FROM_SIDES:
+            cmd += ["-o", f"Duplex={DUPLEX_FROM_SIDES[sides]}"]
+        slot = self.query_one("#input_slot", Select).value
+        media = self.query_one("#media_type", Select).value
+        if isinstance(slot, str) and slot:
+            cmd += ["-o", f"InputSlot={slot}"]
+        if isinstance(media, str) and media:
+            cmd += ["-o", f"MediaType={media}"]
         # dynamic lpoptions - pass as -o Key=Value (avoid duplicates we set)
-        skip = {"PageSize", "print-scaling", "sides", "Duplex", "ColorModel", "cupsPrintQuality", "print-quality", "print-color-mode"}
+        skip = {"PageSize", "print-scaling", "sides", "Duplex", "InputSlot", "MediaType", "ColorModel", "cupsPrintQuality", "print-quality", "print-color-mode"}
         for k, sel in self.opt_widgets.items():
             if k in skip:
                 continue
@@ -1002,8 +1062,12 @@ class PrintApp(App[None]):
             )
         elif sheets > 50 or est_mb > 1000:
             warn += f"\n\nNota: job grande (~{human_mb(est_mb)}), la stampa richiederà diversi minuti."
+        slot = str(self.query_one("#input_slot", Select).value or "")
+        media = str(self.query_one("#media_type", Select).value or "")
+        sides_lbl = str(self.query_one("#sides", Select).value or "")
+        cfg = f"{INPUT_LABELS.get(slot, slot)} · {MEDIA_LABELS.get(media, media)} · {sides_lbl}"
         msg = (
-            f"Stampante: {self.printer_name}\nFile: {pdf}\n{est}\n{warn}"
+            f"Stampante: {self.printer_name}\nFile: {pdf}\n{est}\nConfig: {cfg}\n{warn}"
             f"\n\nComando:\n{' '.join(shlex.quote(c) for c in cmd)}"
         )
         ok = await self.push_screen_wait(ConfirmScreen(msg, "Conferma stampa"))
