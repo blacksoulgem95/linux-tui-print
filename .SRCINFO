@@ -1,6 +1,6 @@
 pkgbase = linux-tui-print
 	pkgdesc = Modern TUI for printing PDFs on CUPS printers
-	pkgver = 0.1.6
+	pkgver = 0.1.7
 	pkgrel = 1
 	url = https://github.com/blacksoulgem95/linux-tui-print
 	arch = any
@@ -10,7 +10,7 @@ pkgbase = linux-tui-print
 	depends = cups
 	depends = poppler
 	optdepends = avahi: printer discovery via mDNS
-	source = linux-tui-print-0.1.6.tar.gz::https://github.com/blacksoulgem95/linux-tui-print/archive/refs/tags/v0.1.6.tar.gz
+	source = linux-tui-print-0.1.7.tar.gz::https://github.com/blacksoulgem95/linux-tui-print/archive/refs/tags/v0.1.7.tar.gz
 	sha256sums = SKIP
 
 pkgname = linux-tui-print

@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
+from typing import Any
 from pathlib import Path
 
 from textual import on, work
@@ -38,7 +41,7 @@ from textual.widgets import (
     TabPane,
 )
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 
 # ----------------------------- shell helpers -----------------------------
 
@@ -216,6 +219,103 @@ DUPLEX_FROM_SIDES = {
     "two-sided-long-edge": "DuplexNoTumble",
     "two-sided-short-edge": "DuplexTumble",
 }
+
+# IPP media-type / media-source (PWG 5101.1), usati dalle code IPP reali
+IPP_MEDIA_LABELS = {
+    "stationery": "Carta normale",
+    "photographic": "Carta fotografica",
+    "envelope": "Busta",
+    "cardstock": "Cartoncino",
+    "labels": "Etichette",
+}
+IPP_SOURCE_LABELS = {
+    "auto": "Automatico",
+    "tray-1": "Cassetto 1",
+    "tray-2": "Cassetto 2",
+    "manual": "Manuale",
+}
+# Mappatura PPD MediaType -> IPP media-type (il driver IPP Canon accetta solo
+# stationery / photographic / envelope: "Coated" del PPD Gutenprint non esiste via IPP)
+MEDIA_TO_IPP = {
+    "Plain": "stationery",
+    "Stationery": "stationery",
+    "StationeryLightweight": "stationery",
+    "StationeryHeavyweight": "stationery",
+    "StationeryBond": "stationery",
+    "Coated": "stationery",
+    "CoatedBrochure": "stationery",
+    "CoatedMatte": "stationery",
+    "Com.brother.thicker": "stationery",
+    "Com.brother.recycled": "stationery",
+    "Labels": "labels",
+    "Envelope": "envelope",
+    "EnvelopeHeavyweight": "envelope",
+    "EnvelopeLightweight": "envelope",
+}
+SLOT_TO_IPP = {
+    "Auto": "auto",
+    "Cassette1": "tray-1",
+    "Cassette2": "tray-2",
+    "Tray1": "tray-1",
+    "Tray2": "tray-2",
+    "Manual": "manual",
+}
+
+
+def ppd_to_ipp_media(choice: str) -> str:
+    if choice in MEDIA_TO_IPP:
+        return MEDIA_TO_IPP[choice]
+    low = choice.lower()
+    if "envelope" in low or "hagaki" in low:
+        return "envelope"
+    if "photo" in low or "gloss" in low or "luster" in low or "matte" in low or "satin" in low:
+        return "photographic"
+    if "label" in low:
+        return "labels"
+    if "card" in low or "thick" in low or "heavy" in low or "bond" in low or "coated" in low:
+        return "stationery"
+    return "stationery"
+
+
+IPP_CAPS_TEST = """{
+  NAME "Media capabilities"
+  OPERATION Get-Printer-Attributes
+  GROUP operation-attributes-tag
+  ATTR charset attributes-charset utf-8
+  ATTR naturalLanguage attributes-natural-language en
+  ATTR uri printer-uri $uri
+}
+"""
+
+
+def device_ipp_caps(printer: str) -> dict[str, list[str]]:
+    """Legge media-type-supported / media-source-supported direttamente dalla stampante IPP."""
+    cache = getattr(device_ipp_caps, "_cache", {})
+    if printer in cache:
+        return cache[printer]
+    v = run(["lpstat", "-v", printer], timeout=2)
+    m = re.search(r":\s*(.+)$", v.stdout.strip(), re.M)
+    uri = m.group(1).strip() if m else ""
+    caps: dict[str, list[str]] = {}
+    if uri.startswith("ipp://") and "localhost" not in uri and have("ipptool"):
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".test", delete=False) as f:
+                f.write(IPP_CAPS_TEST)
+                tpath = f.name
+            try:
+                r = run(["ipptool", "-T", "3", "-tv", uri, tpath], timeout=4)
+            finally:
+                Path(tpath).unlink(missing_ok=True)
+            for ln in r.stdout.splitlines():
+                for key in ("media-type-supported", "media-source-supported"):
+                    mm = re.search(re.escape(key) + r".*=\s*(.+)$", ln)
+                    if mm:
+                        caps[key] = [x.strip() for x in mm.group(1).split(",") if x.strip()]
+        except Exception:
+            pass
+    cache[printer] = caps
+    device_ipp_caps._cache = cache
+    return caps
 
 
 def parse_page_spec(spec: str, total: int) -> tuple[int, str]:
@@ -501,6 +601,7 @@ class PrintApp(App[None]):
                             with Horizontal(classes="row"):
                                 yield Label("Tipo carta")
                                 yield Select([("Carta normale", "Plain")], value="Plain", id="media_type")
+                            yield Label("", id="media_hint", classes="small")
                             with Horizontal(classes="row"):
                                 yield Label("Qualità")
                                 yield Select([("Normal", "normal"), ("Default driver", "default")], value="normal", id="quality")
@@ -698,13 +799,20 @@ class PrintApp(App[None]):
             cont.mount(row)
             self.opt_widgets[g.key] = sel
 
-    def _set_select_from_group(self, sel_id: str, key: str, labels: dict[str, str], fallback: str) -> None:
+    def _set_select_from_group(
+        self, sel_id: str, key: str, labels: dict[str, str], fallback: str,
+        allowed: Any = None,
+    ) -> None:
         try:
             sel = self.query_one(sel_id, Select)
         except Exception:
             return
         grp = next((g for g in self.option_groups if g.key == key), None)
         choices = grp.choices if grp else [fallback]
+        if allowed is not None:
+            filtered = [c for c in choices if allowed(c)]
+            if filtered:
+                choices = filtered
         options = [(labels.get(c, c), c) for c in choices]
         valid = set(choices)
         cur = sel.value if isinstance(sel.value, str) else ""
@@ -717,9 +825,27 @@ class PrintApp(App[None]):
             pass
 
     def update_media_selects(self) -> None:
-        """Popola Cassetto (InputSlot) e Tipo carta (MediaType) dal driver."""
-        self._set_select_from_group("#input_slot", "InputSlot", INPUT_LABELS, "Auto")
-        self._set_select_from_group("#media_type", "MediaType", MEDIA_LABELS, "Plain")
+        """Popola Cassetto (InputSlot) e Tipo carta (MediaType) dal driver, filtrati
+        sui tipi realmente accettati dalla stampante via IPP."""
+        caps = device_ipp_caps(self.printer_name) if self.printer_name else {}
+        self.ipp_media_types = caps.get("media-type-supported", [])
+        self.ipp_media_sources = caps.get("media-source-supported", [])
+        self._set_select_from_group(
+            "#input_slot", "InputSlot", INPUT_LABELS, "Auto",
+            allowed=lambda c: SLOT_TO_IPP.get(c) in self.ipp_media_sources if self.ipp_media_sources else True,
+        )
+        self._set_select_from_group(
+            "#media_type", "MediaType", MEDIA_LABELS, "Plain",
+            allowed=lambda c: ppd_to_ipp_media(c) in self.ipp_media_types if self.ipp_media_types else True,
+        )
+        try:
+            hint = ""
+            if self.ipp_media_types and self.printer_name:
+                names = ", ".join(IPP_MEDIA_LABELS.get(t, t) for t in self.ipp_media_types)
+                hint = f"IPP supportati: {names} · registra lo stesso tipo sul display della stampante"
+            self.query_one("#media_hint", Label).update(hint)
+        except Exception:
+            pass
 
     def supported_qualities(self) -> list[str]:
         """Qualità realmente offerte dal driver/stampante (nomi lowercase)."""
@@ -810,14 +936,26 @@ class PrintApp(App[None]):
         if err:
             return 0, 0.0, f"! {err}"
         color = str(self.query_one("#color_mode", Select).value) != "monochrome"
+        sides = str(self.query_one("#sides", Select).value or "one-sided")
+        duplex = sides in ("two-sided-long-edge", "two-sided-short-edge")
         dpi = self.printer_dpi()
-        sheets = count * copies
-        mb = raster_size_mb(sheets, dpi, color)
-        txt = (
-            f"{count} pagine × {copies} cop{'ia' if copies == 1 else 'ie'} = "
-            f"{sheets} {'foglio' if sheets == 1 else 'fogli'} · "
-            f"~{human_mb(mb)} raster ({dpi} dpi, {'colore' if color else 'mono'})"
-        )
+        facciate = count * copies
+        # Con il fronte/retro 2 facciate stanno su 1 foglio fisico.
+        sheets = math.ceil(facciate / 2) if duplex else facciate
+        # I dati raster inviati alla stampante sono sempre 1 pagina per facciata.
+        mb = raster_size_mb(facciate, dpi, color)
+        if duplex:
+            txt = (
+                f"{count} pagine × {copies} cop{'ia' if copies == 1 else 'ie'} = "
+                f"{facciate} facciate su {sheets} {'foglio' if sheets == 1 else 'fogli'} (fronte/retro) · "
+                f"~{human_mb(mb)} raster ({dpi} dpi, {'colore' if color else 'mono'})"
+            )
+        else:
+            txt = (
+                f"{count} pagine × {copies} cop{'ia' if copies == 1 else 'ie'} = "
+                f"{facciate} {'foglio' if facciate == 1 else 'fogli'} · "
+                f"~{human_mb(mb)} raster ({dpi} dpi, {'colore' if color else 'mono'})"
+            )
         return sheets, mb, txt
 
     def update_estimate(self) -> None:
@@ -986,8 +1124,14 @@ class PrintApp(App[None]):
         media = self.query_one("#media_type", Select).value
         if isinstance(slot, str) and slot:
             cmd += ["-o", f"InputSlot={slot}"]
+            ipp_src = SLOT_TO_IPP.get(slot)
+            if ipp_src and ipp_src in getattr(self, "ipp_media_sources", []):
+                cmd += ["-o", f"media-source={ipp_src}"]
         if isinstance(media, str) and media:
             cmd += ["-o", f"MediaType={media}"]
+            ipp_type = ppd_to_ipp_media(media)
+            if ipp_type in getattr(self, "ipp_media_types", []):
+                cmd += ["-o", f"media-type={ipp_type}"]
         # dynamic lpoptions - pass as -o Key=Value (avoid duplicates we set)
         skip = {"PageSize", "print-scaling", "sides", "Duplex", "InputSlot", "MediaType", "ColorModel", "cupsPrintQuality", "print-quality", "print-color-mode"}
         for k, sel in self.opt_widgets.items():
@@ -1065,7 +1209,12 @@ class PrintApp(App[None]):
         slot = str(self.query_one("#input_slot", Select).value or "")
         media = str(self.query_one("#media_type", Select).value or "")
         sides_lbl = str(self.query_one("#sides", Select).value or "")
-        cfg = f"{INPUT_LABELS.get(slot, slot)} · {MEDIA_LABELS.get(media, media)} · {sides_lbl}"
+        ipp_type = ppd_to_ipp_media(media) if media else ""
+        ipp_src = SLOT_TO_IPP.get(slot, "") if slot else ""
+        ipp_info = ""
+        if getattr(self, "ipp_media_types", []) or getattr(self, "ipp_media_sources", []):
+            ipp_info = f" [IPP: {IPP_MEDIA_LABELS.get(ipp_type, ipp_type)} / {IPP_SOURCE_LABELS.get(ipp_src, ipp_src)}]"
+        cfg = f"{INPUT_LABELS.get(slot, slot)} · {MEDIA_LABELS.get(media, media)} · {sides_lbl}{ipp_info}"
         msg = (
             f"Stampante: {self.printer_name}\nFile: {pdf}\n{est}\nConfig: {cfg}\n{warn}"
             f"\n\nComando:\n{' '.join(shlex.quote(c) for c in cmd)}"

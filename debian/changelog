@@ -1,10 +1,10 @@
-linux-tui-print (0.1.6-1) unstable; urgency=medium
+linux-tui-print (0.1.7-1) unstable; urgency=medium
 
-  * Dedicated Cassetto (InputSlot) and Tipo carta (MediaType) selectors populated
-    from the printer driver, plus Italian labels for common trays/cardstock.
-  * Derive legacy PPD Duplex from sides for PPD-based queues ( duplex long edge
-    on cardstock ), without sending conflicting options to driverless queues.
+  * Fix sheet estimate for duplex jobs: 2 sides count as 1 physical sheet
+    while raster data is still estimated per printed side.
+  * Query IPP media-type-supported / media-source-supported directly from the
+    device, restrict Cassetto/Tipo carta choices to supported media and emit
+    explicit IPP media-type / media-source options (fixes "paper absent" errors
+    from PPD-only media types such as Coated on Canon MB2300).
 
-  * Fix: populate Cassetto/Tipo carta from full lpoptions group list.
-
- -- Sofia Vicedomini <sofia@vicedominisoftworks.com>  Thu, 24 Dec 2026 18:25:00 +0100
+ -- Sofia Vicedomini <sofia@vicedominisoftworks.com>  Thu, 24 Dec 2026 19:30:00 +0100
